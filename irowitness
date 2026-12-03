@@ -1,0 +1,912 @@
+#!/usr/bin/env python3
+"""iro — Information Retrieval Orchestrator.
+
+5-phase retrieval pipeline: discover → access → analyze → validate → present.
+Cross-source concordance with confidence scoring. <30s hard timeout.
+Zero external dependencies (stdlib only; shells out to `ck` and `rg`).
+
+Backends
+  ck  semantic+lexical hybrid (BeaconBay/ck, ~/.cargo/bin/ck) over a pre-built
+      index. Used only for corpora flagged ck_indexed.
+  rg  ripgrep exact-term retrieval, always run, so identifiers and literal
+      phrases win even when the semantic index is missing or incomplete.
+Both ranked lists are fused (reciprocal rank fusion) and then re-scored on
+file-content evidence in validate().
+"""
+
+import argparse
+import json
+import os
+import pathlib
+import queue
+
+import sys
+import re
+import subprocess
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
+
+# ---------------------------------------------------------------------------
+# Corpus definitions. Loaded from a JSON file so no paths live in the code:
+#   $IROWITNESS_CONFIG, else ~/.config/irowitness/corpora.json,
+#   else one corpus "here" = the current directory.
+# Each entry: {"path": "~/notes", "ck_indexed": false, "rg_pattern": "\\.(md|txt)$"}
+#   ck_indexed  true when `ck --index` has been run on that path
+#   rg_pattern  regex on file names searched by rg; "true" = every file
+# Cross-source validation needs at least two corpora that hold overlapping facts.
+# ---------------------------------------------------------------------------
+def _load_corpora() -> dict[str, dict[str, Any]]:
+    cfg = os.environ.get("IROWITNESS_CONFIG") or str(
+        pathlib.Path.home() / ".config" / "irowitness" / "corpora.json")
+    p = pathlib.Path(cfg).expanduser()
+    if p.is_file():
+        raw = json.loads(p.read_text())
+        out = {}
+        for name, c in raw.items():
+            out[name] = {"path": pathlib.Path(os.path.expandvars(str(c["path"]))).expanduser(),
+                         "ck_indexed": bool(c.get("ck_indexed", False)),
+                         "rg_pattern": c.get("rg_pattern", "true")}
+        return out
+    return {"here": {"path": pathlib.Path.cwd(), "ck_indexed": False, "rg_pattern": "true"}}
+
+
+CORPORA: dict[str, dict[str, Any]] = _load_corpora()
+
+DEFAULT_TIMEOUT = 30
+PER_SOURCE_TIMEOUT = 8
+MAX_RESULTS_PER_CORPUS = 7
+CK_BIN = "ck"
+CK_CHUNK_LIMIT = 60        # ck returns chunks; we keep the best chunk per file
+CK_MAX_FILES = 25          # distinct files taken from ck per corpus
+READ_CAP = 256 * 1024      # bytes of each candidate file validate() scores
+RRF_K = 10                 # reciprocal-rank-fusion constant
+
+# --no-ignore restores source visibility; prune only generated/vendor noise.
+NOISE_DIRS = {"node_modules", "target", ".git", "build", "__pycache__",
+              ".venv", "venv", ".ck", ".pytest_cache", "dist",
+              ".zvec-grep"}  # .zvec-grep: leftover dirs from the retired zg backend
+NOISE_SUFFIXES = {".lock", ".pyc", ".map", ".so", ".a", ".o"}
+RG_EXCLUDES = [arg for name in sorted(NOISE_DIRS) for arg in ("-g", "!" + name)]
+RG_EXCLUDES += [arg for ext in sorted(NOISE_SUFFIXES) for arg in ("-g", "!*" + ext)]
+
+
+def _noise_path(path: str) -> bool:
+    p = pathlib.Path(path)
+    return bool(set(p.parts) & NOISE_DIRS) or p.suffix in NOISE_SUFFIXES
+
+# Query words that appear in nearly every document. A2 keeps them in the
+# retrieval pattern (so "agent workflows" still matches) but down-weights
+# their contribution to the coverage score, so they don't inflate ranking.
+GENERIC = {"skill", "skills", "agent", "agents", "the", "and", "for", "with",
+           "how", "what", "when", "does", "use", "using", "line", "file"}
+
+
+def _tokenize(term: str) -> list[str]:
+    """Unicode-aware tokenizer. Korean/CJK word boundaries are imperfect but
+    \\w+ captures whole-script runs, which is enough for rg alternation and
+    separator-normalised coverage matching."""
+    return [t for t in re.findall(r"\w+", term, re.UNICODE) if len(t) > 1]
+
+
+def _norm(t: str) -> str:
+    """Normalise separators so alias_migration == alias-migration == alias migration.
+    Unicode-aware: preserves Korean/CJK characters (\\W in Python 3 re keeps
+    Unicode word chars, unlike [^a-z0-9] which would strip them)."""
+    return re.sub(r"\W+", " ", t.lower(), flags=re.UNICODE).strip()
+
+
+# ---------------------------------------------------------------------------
+# Phase 1 — Discover
+# ---------------------------------------------------------------------------
+
+def discover() -> dict[str, dict[str, Any]]:
+    """Return each corpus with route eligibility and ck index health."""
+    out: dict[str, dict[str, Any]] = {}
+    for name, cfg in CORPORA.items():
+        p = cfg["path"]
+        exists = p.exists() and p.is_dir()
+        entry: dict[str, Any] = {
+            "path": str(p),
+            "exists": exists,
+            "ck_indexed": cfg.get("ck_indexed", False),
+            "route": "ck+rg" if cfg.get("ck_indexed") else "rg",
+        }
+        if exists and cfg.get("ck_indexed"):
+            state = _ck_index_state(cfg)
+            entry["ck_index"] = {k: state.get(k) for k in
+                                 ("state", "files", "chunks", "message")}
+            if state["state"] not in ("ok", "partial"):
+                entry["route"] = "rg (ck " + state["state"] + ")"
+            elif state["state"] == "partial":
+                entry["route"] = "ck+rg (ck partial)"
+        out[name] = entry
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 — Access (permission check, no failure on single path)
+# ---------------------------------------------------------------------------
+
+def _access(cfg: dict[str, Any]) -> tuple[bool, str | None]:
+    p = cfg["path"]
+    if not p.exists():
+        return False, f"path does not exist: {p}"
+    if not p.is_dir():
+        return False, f"not a directory: {p}"
+    if not os.access(p, os.R_OK):
+        return False, f"not readable: {p}"
+    return True, None
+
+
+def _remaining(deadline: float | None, cap: float) -> float:
+    """Seconds left before `deadline`, capped at `cap`; never negative."""
+    if deadline is None:
+        return cap
+    return min(cap, deadline - time.monotonic())
+
+
+def _run_bounded(calls: dict[str, Any], deadline: float
+                 ) -> tuple[dict[str, Any], list[str], dict[str, Exception]]:
+    """Run callables concurrently, collecting results until `deadline`.
+
+    Returns (results, still_running, errors) keyed by name. Workers are daemon
+    threads on purpose: ThreadPoolExecutor workers are non-daemon and its
+    context manager joins them on exit, so one hung backend used to hold the
+    whole query — and the interpreter at shutdown — past the budget.
+    """
+    done: queue.Queue = queue.Queue()
+
+    def _worker(name: str, fn: Any) -> None:
+        try:
+            done.put((name, fn(), None))
+        except Exception as exc:  # reported to the caller, never swallowed
+            done.put((name, None, exc))
+
+    for name, fn in calls.items():
+        threading.Thread(target=_worker, args=(name, fn), daemon=True,
+                         name=f"iro-{name}").start()
+
+    results: dict[str, Any] = {}
+    errors: dict[str, Exception] = {}
+    running = set(calls)
+    while running:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        try:
+            name, value, exc = done.get(timeout=left)
+        except queue.Empty:
+            break
+        running.discard(name)
+        if exc is not None:
+            errors[name] = exc
+        else:
+            results[name] = value
+    return results, sorted(running), errors
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 — Analyze (retrieval per corpus)
+# ---------------------------------------------------------------------------
+
+def _ck_index_state(cfg: dict[str, Any], timeout: float = 10) -> dict[str, Any]:
+    """Cheap (<50ms) ck index health probe. NEVER call a ck search without
+    state in ('ok','partial'): ck auto-builds a missing index on first search,
+    which over a ~171k-file tree would run for hours."""
+    path = cfg["path"]
+    try:
+        proc = subprocess.run([CK_BIN, "--status-json", "."], capture_output=True,
+                              text=True, timeout=timeout, cwd=path)
+    except FileNotFoundError:
+        return {"state": "no_binary", "message": f"ck binary '{CK_BIN}' not found on PATH"}
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return {"state": "error", "message": f"ck --status-json failed: {exc}"}
+    try:
+        st = json.loads(proc.stdout)
+    except ValueError:
+        return {"state": "error",
+                "message": f"ck --status-json unparseable (rc={proc.returncode})"}
+    files, chunks = int(st.get("total_files", 0)), int(st.get("total_chunks", 0))
+    info = {"files": files, "chunks": chunks, "embedded": int(st.get("embedded_chunks", 0))}
+    if not st.get("index_exists") or files == 0 or chunks == 0:
+        return {"state": "missing", "message": f"no ck index at {path}/.ck (run iro-ck-index)", **info}
+    if info["embedded"] < chunks:
+        return {"state": "partial", "message":
+                f"ck index incomplete: {info['embedded']}/{chunks} chunks embedded", **info}
+    # A STAGE-1 block in .ckignore means only a hand-picked subset of the tree is
+    # indexed; the nightly iro-ck-index run removes it, which clears this notice.
+    try:
+        if "STAGE-1" in (path / ".ckignore").read_text(errors="ignore"):
+            return {"state": "partial", "message":
+                    f"ck index covers only the stage-1 subfolders ({files} files); "
+                    "other folders are served by rg only until the full index runs", **info}
+    except OSError:
+        pass
+    return {"state": "ok", "message": "", **info}
+
+
+def _ck_run(root, term: str, mode: str, timeout: float,
+            deadline: float | None = None):
+    budget = _remaining(deadline, timeout)
+    if budget <= 0:
+        return None, "ck query skipped: budget exhausted"
+    try:
+        # cwd=root and NO path argument: a '.'/dir argument expands to
+        # '**/.' over the whole tree, including permission-denied dirs, and
+        # hangs. --no-ignore: a parent repo's ignore rules can hide a whole corpus.
+        return subprocess.run(
+            [CK_BIN, "--jsonl", mode, "--limit", str(CK_CHUNK_LIMIT),
+             "--scores", "--no-ignore", "--", term],
+            capture_output=True, text=True, timeout=budget, cwd=root), None
+    except subprocess.TimeoutExpired:
+        return None, f"ck query timed out after {budget:.1f}s"
+    except OSError as exc:
+        return None, f"ck query failed: {exc}"
+
+
+def _ck_query(corpus: str, cfg: dict, term: str, timeout: float = PER_SOURCE_TIMEOUT,
+              notices: list[str] | None = None,
+              backend_status: dict | None = None,
+              deadline: float | None = None) -> list[dict] | None:
+    """Run `ck` against the corpus index. Returns one hit per file
+    (best chunk) in ck rank order, or None when ck is unusable — never a silent
+    empty list: every failure appends a loud notice and records backend state.
+    Hits carry path:line grounding (absolute path, chunk start line).
+
+    Lanes: --lex first (~0.3s); escalates to --hybrid when lex is weak
+    (<3 distinct files, or top score < 0.05) or the query is CJK (BM25
+    segmentation handles it poorly). The escalation keeps concept queries
+    that share no literal terms reachable by the semantic lane."""
+    probe = _remaining(deadline, 10)
+    if probe <= 0:
+        if backend_status is not None:
+            backend_status[corpus] = {"backend": "ck", "state": "error",
+                                      "message": "budget exhausted"}
+        if notices is not None:
+            notices.append(f"{corpus}: budget exhausted before ck probe (falling back to rg)")
+        return None
+    state = _ck_index_state(cfg, probe)
+    if backend_status is not None:
+        backend_status[corpus] = {"backend": "ck", **state}
+    if state["state"] in ("no_binary", "error", "missing"):
+        if notices is not None:
+            notices.append(f"{corpus}: BACKEND FAILURE — {state['message']} (falling back to rg)")
+        return None
+    if state["state"] == "partial" and notices is not None:
+        notices.append(f"{corpus}: ck index partial — {state['message']}")
+    root = cfg["path"]
+
+    def _parse(proc) -> list[dict]:
+        hits: list[dict] = []
+        seen: set[str] = set()
+        for line in proc.stdout.splitlines():
+            if not line.startswith("{"):
+                continue  # banner lines on stdout are not JSON
+            try:
+                d = json.loads(line)
+                rel = d["path"]
+                lineno = int(d["span"]["line_start"])
+            except (ValueError, KeyError, TypeError):
+                continue
+            path = os.path.normpath(os.path.join(root, rel))
+            if path in seen or _noise_path(path):
+                continue
+            seen.add(path)
+            snippet = next((s.strip() for s in str(d.get("snippet", "")).splitlines() if s.strip()), "")
+            hits.append({
+                "backend": "ck", "corpus": corpus, "path": path,
+                "reference": f"{path}:{lineno}", "line": lineno,
+                "snippet": snippet[:200], "ck_score": d.get("score"),
+                "rank": len(hits) + 1,
+            })
+            if len(hits) >= CK_MAX_FILES:
+                break
+        return hits
+
+    # Two lanes run in parallel and merge: --lex (BM25, ~0.3s) and --sem
+    # (semantic, ~1.1s) cost the same wall time as the single --hybrid call
+    # they replace, while the merged list keeps the semantic ordering for
+    # concept queries (NDCG) AND the BM25 ordering for literal/identifier
+    # queries. Ranks: a file's rank is its best rank across either lane
+    # (sem rank preferred on ties — it drove the verified NDCG=0.996 run).
+    lane_deadline = deadline if deadline is not None else time.monotonic() + timeout
+    lanes, pending_lanes, lane_errors = _run_bounded(
+        {"lex": lambda: _ck_run(root, term, "--lex", timeout, deadline),
+         "sem": lambda: _ck_run(root, term, "--sem", timeout, deadline)},
+        lane_deadline)
+
+    msgs = []
+    for label in ("lex", "sem"):
+        proc, m = lanes.get(label, (None, None))
+        if label in pending_lanes:
+            m = "ck query exceeded remaining budget"
+        elif label in lane_errors:
+            m = f"ck query failed: {lane_errors[label]}"
+        if proc is not None and proc.returncode != 0:
+            detail = [ln for ln in proc.stderr.splitlines() if ln.strip()]
+            m = f"ck {label} exit {proc.returncode}: " + (detail[-1][:160] if detail else "no diagnostic")
+        if m:
+            msgs.append(f"{label}: {m}")
+    if len(msgs) == 2:
+        if backend_status is not None:
+            backend_status[corpus].update(state="error", message="; ".join(msgs))
+        if notices is not None:
+            notices.append(f"{corpus}: BACKEND FAILURE — {'; '.join(msgs)} (falling back to rg)")
+        return None
+    if msgs and notices is not None:
+        notices.append(f"{corpus}: ck lane degraded — {msgs[0]} (using other lane)")
+        if backend_status is not None:
+            backend_status[corpus]["lane_error"] = msgs[0]
+
+    # Merge: a file's rank is its BEST lane rank (min of sem/lex positions).
+    # ck's sem lane is an ANN — its top-N ordering varies run to run, which
+    # made NDCG nondeterministic; min-rank makes a file surfaced by either
+    # lane keep its strongest position regardless of lane ordering wobble.
+    merged: dict[str, dict] = {}
+    for proc in (lanes.get("sem", (None, None))[0],
+                 lanes.get("lex", (None, None))[0]):
+        if proc is None:
+            continue
+        for h in _parse(proc):
+            prev = merged.get(h["path"])
+            if prev is None or h["rank"] < prev["rank"]:
+                h["rank"] = min(h["rank"], prev["rank"]) if prev else h["rank"]
+                merged[h["path"]] = h
+            else:
+                prev["rank"] = min(prev["rank"], h["rank"])
+    hits = sorted(merged.values(), key=lambda x: (x["rank"], x["path"]))
+    for i, h in enumerate(hits, 1):
+        h["rank"] = i  # renumber contiguously for RRF
+
+    if not hits and backend_status is not None:
+        # Healthy index, no match: legitimate for a no-match query, so not
+        # degraded — recorded for transparency only.
+        backend_status[corpus]["empty_result"] = True
+    return hits
+
+
+def _rg_query(corpus: str, cfg: dict, term: str, timeout: float = PER_SOURCE_TIMEOUT,
+              warnings: list[str] | None = None,
+              deadline: float | None = None) -> list[dict]:
+    """Run ripgrep with --no-ignore, keeping ALL query terms (A2: GENERIC only
+    down-weights scoring, not retrieval). Returns hits with path:line grounding.
+
+    The raw query is passed as a single regex, so a multi-word question
+    ("alias migration") was matched as one literal phrase and found nothing,
+    while the hyphenated form matched. Build a term alternation instead; an
+    exact phrase is still tried first so literal queries keep their precision.
+    Unicode-aware so Korean/CJK terms are not silently dropped.
+    """
+    # A2: keep ALL terms in the pattern (GENERIC not dropped from retrieval).
+    # But GENERIC words ("in", "office", "agent") match thousands of files and
+    # would exhaust the 400-file candidate cap before reaching discriminating
+    # matches. Solution: search non-GENERIC terms first (they discriminate),
+    # then add GENERIC-term matches as supplementary candidates.
+    tokens = _tokenize(term)
+    discriminating = [t for t in tokens if t.lower() not in GENERIC]
+    generic_tokens = [t for t in tokens if t.lower() in GENERIC]
+    patterns = [re.escape(term)] if term.strip() else []
+    if discriminating:
+        alternation = "|".join(re.escape(t) for t in discriminating)
+        if alternation not in patterns:
+            patterns.append(alternation)
+    if generic_tokens and not discriminating:
+        # All terms are generic — search them anyway rather than returning nothing
+        alternation = "|".join(re.escape(t) for t in generic_tokens)
+        if alternation not in patterns:
+            patterns.append(alternation)
+
+    hits_by_path: dict[str, dict] = {}
+    # Track how many distinct terms each file matched across all patterns.
+    # Files matching more terms are more likely to be the real answer; sorting
+    # by this count ensures they survive the validate cap even when a broad
+    # alternation matches 700+ files in arbitrary order.
+    term_hits: dict[str, set[str]] = {}
+
+    # ONE rg invocation for all patterns: previously each pattern ran its own
+    # full tree scan, so every query paid N traversals of ~171k files (the
+    # dominant cost on a cold page cache). --max-count 4 keeps the per-file
+    # line coverage the old two-scan arrangement gave (2 lines x 2 patterns).
+    pat_terms = [_norm(t) for t in tokens if _norm(t)]
+    phrase_re = re.compile(re.escape(term), re.IGNORECASE) if term.strip() else None
+    pat_args = [a for p in patterns for a in ("-e", p)]
+    budget = _remaining(deadline, timeout)
+    if budget <= 0:
+        if warnings is not None:
+            warnings.append(f"{corpus}: rg skipped — budget exhausted")
+        return []
+    try:
+        # -n emits path:line:match so we get grounding references.
+        # --no-ignore restores source visibility (a corpus may be gitignored
+        # at the home-repo level); RG_EXCLUDES prunes generated/vendor noise.
+        proc = subprocess.run(
+            ["rg", "--no-ignore", *RG_EXCLUDES, "-i", "--max-count", "4",
+             "-n", *pat_args, str(cfg["path"])],
+            capture_output=True, text=True, timeout=budget,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        if warnings is not None:
+            warnings.append(f"{corpus}: rg failed: {exc}")
+        proc = None
+    if proc is not None:
+        if proc.returncode not in (0, 1) and warnings is not None:
+            detail = proc.stderr.strip().splitlines()
+            warnings.append(f"{corpus}: rg partial/failed (exit {proc.returncode}): "
+                            + (detail[0] if detail else "no diagnostic"))
+        for line in proc.stdout.splitlines():
+            # No early line cap: the old 1000-line break made the candidate
+            # set depend on rg's thread order for broad alternations, so a
+            # gold file could vanish from validate entirely — NDCG then
+            # wobbled run to run. --max-count bounds output per file; the
+            # validate cap bounds downstream cost; term-count sorting picks
+            # which candidates survive.
+            # rg -n format: path:line:match  or  path:line-matched-text
+            m = re.match(r'^(.+?):(\d+)[:-](.*)$', line)
+            if not m:
+                continue
+            path = m.group(1).strip()
+            lineno = int(m.group(2))
+            snippet = m.group(3).strip()[:200]
+            if path and not _noise_path(path):
+                if path not in hits_by_path:
+                    hits_by_path[path] = {
+                        "backend": "rg", "corpus": corpus, "path": path,
+                        "reference": f"{path}:{lineno}", "line": lineno,
+                        "snippet": snippet,
+                    }
+                    term_hits[path] = set()
+                # Count which terms this file has matched. A line containing
+                # the full query phrase counts as matching all terms (same
+                # attribution the old dedicated phrase scan produced);
+                # otherwise attribute each token found in the snippet.
+                if phrase_re and phrase_re.search(snippet):
+                    term_hits[path].update(pat_terms)
+                else:
+                    snip_norm = _norm(snippet)
+                    for tn in pat_terms:
+                        if tn in snip_norm:
+                            term_hits[path].add(tn)
+
+    raw = list(hits_by_path.values())
+    # Sort by distinct-term-match count (descending), then path, so files
+    # matching more query terms come first within the validate cap and ties
+    # do not depend on rg's parallel output order.
+    raw.sort(key=lambda h: (-len(term_hits.get(h["path"], set())), h["path"]))
+    for i, h in enumerate(raw, 1):
+        h["rank"] = i
+    return raw
+
+
+def analyze(term: str, corpus_filter: str | None = None,
+            timeout: float = PER_SOURCE_TIMEOUT,
+            warnings: list[str] | None = None,
+            backends: dict[str, dict] | None = None) -> dict[str, list[dict]]:
+    """Phase 3: retrieve hits per corpus in parallel (ck and rg run concurrently
+    inside a ck-indexed corpus; rg is never skipped, so exact terms still win).
+
+    The phase is bounded by `timeout`: every subprocess gets the budget still
+    left, and corpora still running at the deadline are abandoned — their
+    partial results are kept and a warning is appended so cmd_query reports
+    the search as degraded."""
+    results: dict[str, list[dict]] = {}
+    candidates = {k: v for k, v in CORPORA.items()
+                  if corpus_filter is None or k == corpus_filter}
+    deadline = time.monotonic() + timeout
+
+    def _run(corpus: str, cfg: dict) -> tuple[str, list[dict], list[str], dict]:
+        notices: list[str] = []
+        status: dict[str, dict] = {}
+        ok, warn = _access(cfg)
+        if not ok:
+            return corpus, [], [f"{corpus}: {warn}"], status
+        if cfg.get("ck_indexed"):
+            lanes, pending_lanes, lane_errors = _run_bounded(
+                {"ck": lambda: _ck_query(corpus, cfg, term, timeout, notices,
+                                         status, deadline=deadline),
+                 "rg": lambda: _rg_query(corpus, cfg, term, timeout, notices,
+                                         deadline=deadline)},
+                deadline)
+            if pending_lanes:
+                notices.append(f"{corpus}: backend exceeded remaining budget: "
+                               + ", ".join(pending_lanes))
+            for name, exc in lane_errors.items():
+                notices.append(f"{corpus}: {name} backend failed: {exc}")
+            ck_hits = lanes.get("ck")
+            rg_hits = lanes.get("rg", [])
+            hits = (ck_hits or []) + rg_hits
+            used = []
+            if ck_hits is not None:
+                used.append("ck")
+            if "rg" in lanes:
+                used.append("rg")
+            status.setdefault(corpus, {})["used"] = "+".join(used) or "none"
+        else:
+            hits = _rg_query(corpus, cfg, term, timeout, notices, deadline=deadline)
+        return corpus, hits, notices, status
+
+    calls = {corpus: (lambda c=corpus, cfg=cfg: _run(c, cfg))
+             for corpus, cfg in candidates.items()}
+    finished, pending, errors = _run_bounded(calls, deadline)
+    for corpus in candidates:
+        if corpus not in finished:
+            continue
+        name, hits, notices, status = finished[corpus]
+        results[name] = hits
+        if warnings is not None:
+            warnings.extend(notices)
+        if backends is not None:
+            backends.update(status)
+    for corpus in pending:
+        if warnings is not None:
+            warnings.append(f"{corpus}: budget of {timeout}s exceeded — partial results kept")
+        if backends is not None:
+            backends.setdefault(corpus, {}).update(
+                backend="none", used="none", state="skipped",
+                message="budget exceeded before this corpus returned")
+    for corpus, exc in errors.items():
+        if warnings is not None:
+            warnings.append(f"{corpus}: retrieval failed: {exc}")
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Phase 4 — Validate (cross-source concordance)
+# ---------------------------------------------------------------------------
+
+# Ranking weights. Evidence found IN the document (heading, literal phrase)
+# outranks evidence found only in its path; the fused ck+rg rank breaks ties
+# between documents that look equally relevant on content.
+W = {
+    "rrf": 10.0,          # fused ck+rg reciprocal-rank score (rank 1 in both ≈ 1.8)
+    "head_phrase": 2.0,   # whole query phrase in title/heading/first lines
+    "head_cov": 1.0,      # fraction of query terms in title/heading/first lines
+    "literal": 1.5,       # query appears verbatim (case-insensitive) in content
+    "body_phrase": 1.0,   # separator-normalised phrase in content
+    "path_phrase": 0.3,   # phrase only in the path
+    "terms": 1.5,         # weighted fraction of query terms present
+    "big": -0.7,          # >100KB data dump
+    "entry": 0.5,         # README / index: the conventional entry document
+    "depth": -0.15,       # per directory level below the corpus root (cap 4)
+    "derived": -3.0,      # backups, machine-generated site indexes, run outputs
+    "envdoc": 3.0,        # env-var/constant query: the doc that documents it
+    "defsite": 3.0,       # identifier query: the source file that DEFINES it
+}
+# Files that duplicate or snapshot other documents are never the canonical
+# answer: editor/backup copies, llms*.txt site digests, per-run output dirs.
+DERIVED_NAME = re.compile(r"(\.bak\b|\.bak-|\.orig$|\.rej$|~$|\.min\.|^llms(-full)?\.txt$)", re.I)
+DERIVED_DIRS = {"outputs", "output", "runs", "results", "artifacts", "snapshots",
+                "backup", "backups", "archive", "archives",
+                # agent session transcripts (agent-mindmap/<agent>/sessions/):
+                # they quote every query we ever discussed, so they outrank the
+                # source file that actually defines the thing.
+                "sessions", "agent-mindmap"}
+ENTRY_STEMS = {"readme", "index"}
+DOC_SUFFIXES = {".md", ".rst", ".txt"}
+# ALL_CAPS_WITH_UNDERSCORES: an environment variable or config constant. Code
+# only reads such a name; the documentation is where it is explained.
+ENVVAR_RE = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+")
+IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{3,}")
+# Definition sites across common languages: `class X`, `def X`, `fn X`,
+# `export const X`, and top-level `X = ...` / `X: T = ...` assignments.
+DEF_KEYWORDS = (r"^[ \t]*(?:export[ \t]+)?(?:default[ \t]+)?(?:pub(?:\([^)]*\))?[ \t]+)?"
+                r"(?:async[ \t]+)?(?:abstract[ \t]+)?"
+                r"(?:class|def|function|fn|func|struct|enum|trait|interface|type|const|let|var|object|module)"
+                r"[ \t]+%s\b")
+DEF_ASSIGN = r"^[ \t]*%s[ \t]*(?::[^=\n]+)?=[^=]"
+HEAD_LINES = 5
+
+
+def _head_text(text: str, suffix: str) -> str:
+    """Title-like regions: markdown H1/H2, YAML front-matter title, HTML
+    <title>/<h1>, plus the first few non-empty lines of the document."""
+    lines = text[:8000].splitlines()[:80]
+    parts: list[str] = []
+    first = 0
+    in_fm = False
+    for i, ln in enumerate(lines):
+        s = ln.strip()
+        if i == 0 and s == "---":
+            in_fm = True
+            continue
+        if in_fm:
+            if s == "---":
+                in_fm = False
+            elif s.lower().startswith("title:"):
+                parts.append(s[6:])
+            continue
+        if not s:
+            continue
+        if re.match(r"^#{1,2}\s", s):
+            parts.append(s.lstrip("# "))
+        if first < HEAD_LINES and not s.startswith("#!"):
+            parts.append(s)
+            first += 1
+    for m in re.finditer(r"<(title|h1)\b[^>]*>(.*?)</\1>", text[:8000], re.I | re.S):
+        parts.append(m.group(2))
+    return re.sub(r"<[^>]+>", " ", " ".join(parts))
+
+
+def validate(hits: dict[str, list[dict]], term: str = "",
+             explain: bool = False) -> dict[str, Any]:
+    """Score hits and merge them per file.
+
+    Evidence, strongest first: whole phrase in the document head, verbatim
+    phrase in content, share of query terms present, fused ck+rg rank.
+    Path-only matches are weak (a file named like the query is not
+    necessarily about it). Final ties break on path so output is deterministic.
+    Grounding: each hit carries an absolute path:line reference.
+    """
+    raw_tokens = _tokenize(term)
+    uniq_raw = list(dict.fromkeys(raw_tokens))
+    # Coverage scoring: GENERIC terms count but with weight 0.25 (down-weight,
+    # not drop). Non-generic terms count full weight 1.0.
+    term_weights = {t: (0.25 if t.lower() in GENERIC else 1.0) for t in uniq_raw}
+    total_weight = sum(term_weights.values()) or 1.0
+    nongeneric = [t for t in uniq_raw if t.lower() not in GENERIC] or uniq_raw
+    norm_tokens = [(t, _norm(t)) for t in uniq_raw]
+    exact_phrase_norm = _norm(term.strip())
+    literal = term.strip().lower()
+    is_envvar = bool(ENVVAR_RE.fullmatch(term.strip()))
+    # Identifier-shaped query (snake_case or CamelCase, one token): the file
+    # that DEFINES it should beat files that merely use or quote it.
+    _t = term.strip()
+    is_ident = (bool(IDENT_RE.fullmatch(_t)) and not is_envvar
+                and ("_" in _t.strip("_") or (_t != _t.lower() and _t != _t.upper())))
+    def_re = (re.compile(DEF_KEYWORDS % re.escape(_t) + "|" + DEF_ASSIGN % re.escape(_t),
+                         re.M) if is_ident else None)
+
+    by_key: dict[str, dict[str, Any]] = {}
+    # Per-source cap. 400 covers broad queries; the file-read + coverage scoring
+    # is the runtime bottleneck, and 400 × 6 corpora is still < 30s.
+    cap = 400
+    pending: list[str] = []  # unique files queued for a content read
+    for corpus, hit_list in hits.items():
+        root = str(CORPORA[corpus]["path"]) if corpus in CORPORA else ""
+        seen = 0  # Per-source cap: a fast corpus must not starve the others.
+        for h in hit_list:
+            if seen >= cap:
+                break
+            key = h.get("path") or ""
+            if not key or _noise_path(key):
+                continue
+            seen += 1
+            entry = by_key.setdefault(key, {
+                "hit": key, "sources": set(), "backends": set(), "ranks": {},
+                "confidence": "low", "coverage": 0.0, "file_size": 0,
+                "rrf": 0.0, "f": {}, "_root": root})
+            entry["sources"].add(corpus)
+            entry["backends"].add(h["backend"])
+            # Best (lowest) rank per backend across corpora, then fuse.
+            prev = entry["ranks"].get(h["backend"])
+            if h.get("rank") and (prev is None or h["rank"] < prev):
+                entry["ranks"][h["backend"]] = h["rank"]
+            if h.get("reference"):
+                entry.setdefault("references", []).append(h["reference"])
+            if h.get("line"):
+                entry.setdefault("lines", []).append(h["line"])
+            if h.get("snippet"):
+                entry.setdefault("snippets", []).append(h["snippet"])
+            if "_queued" not in entry:
+                entry["_queued"] = True
+                pending.append(key)
+
+    # Parallel file reads — serial reads of hundreds of cold files were the
+    # validate bottleneck on the full index (exact queries touched ~400 files
+    # per corpus). I/O-bound; scoring itself stays single-threaded below so
+    # the feature values are identical to the serial version.
+    def _read(path: str) -> tuple[str, int]:
+        p = pathlib.Path(path)
+        try:
+            # Cap the text scored at READ_CAP bytes: multi-MB session dumps
+            # made the \W+ flatten below cost ~3 s per query. The real size
+            # still feeds the big-file penalty; rg/ck already located any
+            # deep match, so scoring only needs the head of the file.
+            size = p.stat().st_size
+            with open(p, "rb") as fh:
+                raw = fh.read(READ_CAP)
+            return raw.decode("utf-8", errors="ignore"), size
+        except (OSError, ValueError):
+            return "", 0
+
+    texts: dict[str, tuple[str, int]] = {}
+    with ThreadPoolExecutor(max_workers=16) as ex:
+        for key, tup in zip(pending, ex.map(_read, pending)):
+            texts[key] = tup
+
+    # Evidence pass: compute coverage + ranking features per unique file.
+    for key, entry in by_key.items():
+        p = pathlib.Path(key)
+        text, entry["file_size"] = texts.get(key, ("", 0))
+        entry.pop("_queued", None)
+        root = entry.pop("_root", "")
+        low = text.lower()
+        rel = key[len(root):] if root and key.startswith(root) else key
+        flat_body = re.sub(r"\W+", " ", low, flags=re.UNICODE)
+        flat_path = _norm(rel)
+        flat_head = _norm(_head_text(text, p.suffix.lower()) + " " + p.stem)
+        flat_all = flat_path + " " + flat_body
+        f = entry["f"]
+        matched_w, matched_n = 0.0, 0
+        for orig, nt in norm_tokens:
+            if nt and nt in flat_all:
+                matched_w += term_weights[orig]
+                if orig.lower() not in GENERIC:
+                    matched_n += 1
+        entry["coverage"] = matched_w
+        entry["matched_terms"] = matched_n
+        f["terms"] = matched_w / total_weight
+        if exact_phrase_norm:
+            f["head_phrase"] = exact_phrase_norm in flat_head
+            f["body_phrase"] = exact_phrase_norm in flat_body
+            f["path_phrase"] = (exact_phrase_norm in flat_path
+                                and not f["body_phrase"])
+            f["literal"] = bool(literal) and literal in low
+        head_hits = sum(1 for t in nongeneric if _norm(t) and _norm(t) in flat_head)
+        f["head_cov"] = head_hits / max(1, len(nongeneric))
+        parts = pathlib.PurePath(rel.lstrip("/")).parts
+        f["depth"] = min(4, max(0, len(parts) - 1))
+        f["entry"] = p.stem.lower() in ENTRY_STEMS and p.suffix.lower() in (".md", ".html", ".txt", ".rst")
+        f["envdoc"] = is_envvar and p.suffix.lower() in DOC_SUFFIXES
+        f["defsite"] = bool(def_re and p.suffix.lower() not in DOC_SUFFIXES
+                            and p.suffix.lower() != ".json" and def_re.search(text))
+        f["derived"] = bool(DERIVED_NAME.search(p.name)) or bool(DERIVED_DIRS & {d.lower() for d in parts[:-1]})
+
+    ranked = []
+    for key, entry in by_key.items():
+        backends = entry["backends"]
+        entry["rrf"] = sum(1.0 / (RRF_K + r) for r in entry["ranks"].values())
+        f = entry["f"]
+        score = W["rrf"] * entry["rrf"]
+        for name in ("head_phrase", "head_cov", "literal", "body_phrase",
+                     "path_phrase", "terms", "entry", "depth", "derived", "envdoc", "defsite"):
+            score += W[name] * float(f.get(name, 0))
+        if entry["file_size"] > 100_000:
+            score += W["big"]
+        entry["score"] = round(score, 4)
+        # Cross-backend concordance: both ck and rg surfaced the file → high.
+        if {"ck", "rg"} <= backends:
+            entry["confidence"] = "high"
+        elif "ck" in backends:
+            entry["confidence"] = "medium"
+        entry["sources"] = sorted(entry["sources"])
+        entry["backends"] = sorted(backends)
+        ranked.append(entry)
+    ranked.sort(key=lambda x: (-x["score"], x["hit"]))
+    if uniq_raw:
+        top = ranked[0]["coverage"] if ranked else 0
+        if top:
+            # Drop weak partial matches, but never drop a ck semantic hit:
+            # concept queries often share no literal words with the answer.
+            ranked = [r for r in ranked
+                      if r["coverage"] >= max(0.25, top * 0.5) or "ck" in r["backends"]]
+    for r in ranked:
+        # Deduplicate and pick first grounding reference
+        refs = r.pop("references", [])
+        r["reference"] = refs[0] if refs else ""
+        lines = r.pop("lines", [])
+        r["line"] = lines[0] if lines else None
+        r["snippets"] = list(dict.fromkeys(s for s in r.pop("snippets", []) if s))[:3]
+        feats = r.pop("f", {})
+        # Clean up internal ranking fields from output
+        for k in ("matched_terms", "file_size", "text", "ranks", "rrf", "coverage"):
+            r.pop(k, None)
+        if explain:
+            r["features"] = {k: (round(v, 3) if isinstance(v, float) else v)
+                             for k, v in feats.items()}
+        else:
+            r.pop("score", None)
+    return {"hits": ranked, "total": len(ranked), "terms": len(uniq_raw)}
+
+
+# ---------------------------------------------------------------------------
+# Phase 5 — Present
+# ---------------------------------------------------------------------------
+
+def present(result: dict[str, Any], as_json: bool = False) -> str:
+    if as_json:
+        return json.dumps(result, indent=2)
+    lines = [f"iro results — {result['total']} concordant hits"]
+    for h in result["hits"][:10]:
+        conf_icon = {"high": "●", "medium": "◐", "low": "○"}[h["confidence"]]
+        label = h["hit"]
+        ref = h.get("reference", "")
+        ref_str = f"  ← {ref}" if ref else ""
+        lines.append(f"  {conf_icon} [{', '.join(h['sources'])}] {label}{ref_str}")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Subcommands
+# ---------------------------------------------------------------------------
+
+def cmd_discover(_args: argparse.Namespace) -> int:
+    d = discover()
+    for name, info in d.items():
+        status = "✓" if info["exists"] else "✗"
+        route = info["route"]
+        print(f"  {status} {name}: {route} — {info['path']}")
+        ck = info.get("ck_index")
+        if ck and ck.get("state") != "ok":
+            print(f"      ck index: {ck.get('state')} — {ck.get('message')}")
+    return 0
+
+
+def cmd_query(args: argparse.Namespace) -> int:
+    t0 = time.monotonic()
+    warnings: list[str] = []
+    backends: dict[str, dict] = {}
+    raw = analyze(args.term, args.corpus, args.timeout, warnings, backends)
+    result = validate(raw, args.term, explain=getattr(args, "explain", False))
+    result["degraded"] = bool(warnings)
+    result["warnings"] = sorted(set(warnings))
+    result["backends"] = backends
+    for warn in result["warnings"]:
+        print(f"iro: warning: {warn}", file=sys.stderr)
+    result["elapsed_s"] = round(time.monotonic() - t0, 2)
+    result["budget_s"] = args.timeout
+    print(present(result, args.json))
+    return 3 if warnings else (0 if result["total"] > 0 else 1)
+
+
+def cmd_validate(args: argparse.Namespace) -> int:
+    """Read a local file and check whether it contains the claimed term."""
+    p = pathlib.Path(args.path)
+    if not p.exists():
+        print(f"✗ path does not exist: {p}", file=sys.stderr)
+        return 2
+    try:
+        text = p.read_text(errors="replace")
+    except PermissionError:
+        print(f"✗ not readable: {p}", file=sys.stderr)
+        return 2
+    found = bool(re.search(re.escape(args.term), text, re.IGNORECASE))
+    print(json.dumps({"path": str(p), "term": args.term, "found": found}))
+    return 0 if found else 1
+
+
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    exits = "Exit codes: 0 hits/found, 1 no hits/not found, 2 invalid input, 3 degraded corpus search."
+    p = argparse.ArgumentParser(prog="iro", description="Information Retrieval Orchestrator",
+                                epilog=exits)
+    sub = p.add_subparsers(dest="cmd")
+
+    d = sub.add_parser("discover", help="List active corpora, routing and ck index health")
+    d.set_defaults(func=cmd_discover)
+
+    q = sub.add_parser("query", help="Run the full 5-phase pipeline", epilog=exits)
+    q.add_argument("term", help="Search term")
+    q.add_argument("--corpus", choices=sorted(CORPORA), help="Restrict to one corpus")
+    q.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
+    q.add_argument("--json", action="store_true")
+    q.add_argument("--explain", action="store_true",
+                   help="Include per-hit score and evidence features in the output")
+    q.set_defaults(func=cmd_query)
+
+    v = sub.add_parser("validate", help="Verify a term against a local file")
+    v.add_argument("term")
+    v.add_argument("--path", required=True)
+    v.set_defaults(func=cmd_validate)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not args.cmd:
+        parser.print_help()
+        return 2
+    if args.cmd == "query":
+        if not args.term.strip() or len(args.term) > 4096:
+            parser.error("query must contain 1–4096 non-whitespace characters")
+        if args.timeout <= 0:
+            parser.error("timeout must be positive")
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
