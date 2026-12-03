@@ -13,6 +13,9 @@ export IROWITNESS_CONFIG="$fx/corpora.json"
 cd "$fx"
 out="$("$root" query "database migration")"
 echo "$out" | grep -q 'migrate.py' || { echo "FAIL: expected migrate.py in results"; echo "$out"; exit 1; }
+out_deploy="$("$root" query "deploy checklist")"
+echo "$out_deploy" | grep -q 'deploy.md' || { echo "FAIL: expected deploy.md in deploy checklist results"; echo "$out_deploy"; exit 1; }
 "$root" validate --path "$fx/notes/deploy.md" "migration" >/dev/null && echo "validate: found, ok"
 "$root" validate --path "$fx/notes/deploy.md" "zebra" >/dev/null && { echo "FAIL: zebra should not be found"; exit 1; } || echo "validate: absent term correctly not found"
+bash "$here/test_validate.sh"
 echo "SMOKE PASS"

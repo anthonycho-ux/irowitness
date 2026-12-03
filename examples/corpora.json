@@ -1,11 +1,11 @@
 {
   "notes": {
-    "path": "~/Documents/notes",
+    "path": "~/notes",
     "ck_indexed": false,
     "rg_pattern": "\\.(md|txt)$"
   },
-  "projects": {
-    "path": "~/code",
+  "docs": {
+    "path": "~/docs",
     "ck_indexed": true,
     "rg_pattern": "true"
   }

@@ -82,6 +82,36 @@ def _noise_path(path: str) -> bool:
 GENERIC = {"skill", "skills", "agent", "agents", "the", "and", "for", "with",
            "how", "what", "when", "does", "use", "using", "line", "file"}
 
+# Function words and claim scaffolding carry no evidence by themselves. They
+# are removed before cross-corpus claim validation; GENERIC remains part of
+# retrieval/scoring for query compatibility.
+CLAIM_STOPWORDS = {
+    "a", "an", "the", "and", "or", "but", "if", "then", "else", "is", "are",
+    "was", "were", "be", "been", "being", "am", "do", "does", "did", "done",
+    "have", "has", "had", "i", "you", "he", "she", "it", "we", "they", "me",
+    "him", "her", "us", "them", "this", "that", "these", "those", "there",
+    "here", "to", "of", "in", "on", "for", "with", "without", "within", "by",
+    "at", "as", "from", "into", "about", "than", "so", "such", "can", "could",
+    "should", "would", "will", "shall", "may", "might", "must", "not", "no",
+    "never", "currently", "now", "still", "when", "where", "which", "who",
+    "what", "how", "whether", "true", "false",
+}
+
+# Claim-validation parameters. A window is intentionally small — roughly a
+# paragraph — because support means the claim's terms are asserted together,
+# not merely scattered across a large file.
+CLAIM_SUPPORT_THRESHOLD = 0.70
+CLAIM_WINDOW_LINES = 8
+CLAIM_WINDOW_STEP = 4
+CLAIM_MAX_CANDIDATES_PER_CORPUS = 25
+NEGATION_CUE_PATTERNS = tuple(
+    re.compile(pattern, re.IGNORECASE) for pattern in (
+        r"\bnot\b", r"\bnever\b", r"\bno\s+longer\b", r"\breplaced\b",
+        r"\bretired\b", r"\bdeprecated\b", r"\bsuperseded\b",
+        r"\boutdated\b", r"\bwas\b", r"\bformerly\b",
+    )
+)
+
 
 def _tokenize(term: str) -> list[str]:
     """Unicode-aware tokenizer. Korean/CJK word boundaries are imperfect but
@@ -801,6 +831,188 @@ def validate(hits: dict[str, list[dict]], term: str = "",
 
 
 # ---------------------------------------------------------------------------
+# Cross-corpus claim validation
+# ---------------------------------------------------------------------------
+
+def _claim_units(claim: str) -> list[str]:
+    """Extract searchable content units from a claim.
+
+    Tokens are lower-cased, de-duplicated in first-use order, and stripped of
+    both the retrieval GENERIC set and ordinary function words. The result is
+    the vocabulary that must co-occur in a paragraph-sized window for a file
+    to count as evidence.
+    """
+    tokens = [t.lower() for t in _tokenize(claim)]
+    unique = list(dict.fromkeys(tokens))
+    return [t for t in unique if t not in GENERIC and t not in CLAIM_STOPWORDS]
+
+
+def _claim_windows(text: str) -> list[list[tuple[int, str]]]:
+    """Return overlapping paragraph-sized windows as (line number, line) rows.
+
+    Blank lines are omitted. Windows contain at most CLAIM_WINDOW_LINES
+    non-blank lines and overlap by half a window, so a statement split near a
+    chunk boundary still has a chance to be evaluated as one unit.
+    """
+    rows = [(n, line) for n, line in enumerate(text.splitlines(), 1)
+            if line.strip()]
+    if not rows:
+        return []
+    width = CLAIM_WINDOW_LINES
+    if len(rows) <= width:
+        return [rows]
+    last_start = len(rows) - width
+    starts = list(range(0, last_start + 1, CLAIM_WINDOW_STEP))
+    if starts[-1] != last_start:
+        starts.append(last_start)
+    return [rows[start:start + width] for start in starts]
+
+
+def _scan_claim_file(path: str, units: list[str]) -> dict[str, Any] | None:
+    """Find the strongest qualifying support/conflict window in one file."""
+    try:
+        p = pathlib.Path(path)
+        with open(p, "rb") as fh:
+            raw = fh.read(READ_CAP)
+        text = raw.decode("utf-8", errors="ignore")
+    except (OSError, ValueError):
+        return None
+
+    norm_units = [(unit, _norm(unit)) for unit in units]
+    best_support: dict[str, Any] | None = None
+    best_conflict: dict[str, Any] | None = None
+    for rows in _claim_windows(text):
+        window_text = "\n".join(line for _, line in rows)
+        flat = _norm(window_text)
+        padded = f" {flat} "
+        matched = [unit for unit, norm in norm_units
+                   if norm and f" {norm} " in padded]
+        ratio = len(matched) / len(units)
+        if ratio < CLAIM_SUPPORT_THRESHOLD:
+            continue
+
+        line_no = rows[0][0]
+        for candidate_line, original in rows:
+            candidate_flat = f" {_norm(original)} "
+            has_unit = any(norm and f" {norm} " in candidate_flat
+                           for _, norm in norm_units)
+            if has_unit:
+                line_no = candidate_line
+                break
+        snippet = re.sub(r"\s+", " ", window_text).strip()[:220]
+        is_conflict = any(cue.search(window_text) for cue in NEGATION_CUE_PATTERNS)
+        entry: dict[str, Any] = {
+            "path": str(p),
+            "line": line_no,
+            "verdict": "conflict" if is_conflict else "support",
+            "snippet": snippet,
+            "_ratio": ratio,
+        }
+        if entry["verdict"] == "conflict":
+            if best_conflict is None or ratio > best_conflict["_ratio"]:
+                best_conflict = entry
+        elif best_support is None or ratio > best_support["_ratio"]:
+            best_support = entry
+
+    # A contradiction is more decision-relevant than a same-file positive
+    # mention, so it wins when both kinds of qualifying windows exist.
+    return best_conflict or best_support
+
+
+def _claim_candidates(raw: dict[str, list[dict]]) -> dict[str, list[str]]:
+    """Choose retrieved files to inspect, per corpus, in best-rank order."""
+    candidates: dict[str, list[str]] = {}
+    for corpus, hit_list in raw.items():
+        best_rank: dict[str, int] = {}
+        for hit in hit_list:
+            path = hit.get("path") or ""
+            if not path or _noise_path(path):
+                continue
+            try:
+                rank = int(hit.get("rank") or 999999)
+            except (TypeError, ValueError):
+                rank = 999999
+            if path not in best_rank or rank < best_rank[path]:
+                best_rank[path] = rank
+        ordered = sorted(best_rank, key=lambda path: (best_rank[path], path))
+        candidates[corpus] = ordered[:CLAIM_MAX_CANDIDATES_PER_CORPUS]
+    return candidates
+
+
+def validate_claim(claim: str, timeout: float = DEFAULT_TIMEOUT) -> dict[str, Any]:
+    """Check a claim across every configured corpus.
+
+    Retrieval uses analyze() unchanged. Validation then re-reads only the
+    retrieved candidate files and asks a stricter question than ranking does:
+    do most content words occur together in one paragraph-sized window, and
+    does that window carry a negation/contradiction cue?
+    """
+    units = _claim_units(claim)
+    if not units:
+        raise ValueError("claim has no searchable content words")
+
+    retrieval_term = " ".join(units)
+    warnings: list[str] = []
+    backends: dict[str, dict] = {}
+    raw = analyze(retrieval_term, None, timeout, warnings, backends)
+    candidates = _claim_candidates(raw)
+
+    evidence: list[dict[str, Any]] = []
+    corpus_verdicts: dict[str, str] = {}
+    supporting_corpora: list[str] = []
+    for corpus in CORPORA:
+        corpus_evidence: list[tuple[float, dict[str, Any]]] = []
+        for path in candidates.get(corpus, []):
+            found = _scan_claim_file(path, units)
+            if found is None:
+                continue
+            ratio = found.pop("_ratio")
+            entry = {
+                "corpus": corpus,
+                "path": found["path"],
+                "line": found["line"],
+                "verdict": found["verdict"],
+                "snippet": found["snippet"],
+            }
+            corpus_evidence.append((ratio, entry))
+
+        # Higher window coverage first; paths make ties deterministic.
+        corpus_evidence.sort(key=lambda item: (-item[0], item[1]["path"]))
+        entries = [entry for _, entry in corpus_evidence]
+        evidence.extend(entries)
+        has_support = any(e["verdict"] == "support" for e in entries)
+        has_conflict = any(e["verdict"] == "conflict" for e in entries)
+        if has_support:
+            supporting_corpora.append(corpus)
+        if has_support and has_conflict:
+            corpus_verdicts[corpus] = "mixed"
+        elif has_support:
+            corpus_verdicts[corpus] = "supporting"
+        elif has_conflict:
+            corpus_verdicts[corpus] = "conflicting"
+        else:
+            corpus_verdicts[corpus] = "no qualifying evidence"
+
+    conflicting = [e for e in evidence if e["verdict"] == "conflict"]
+    validity = min(100, len(supporting_corpora) * 50) - len(conflicting) * 25
+    validity = max(0, validity)
+    return {
+        "claim": claim,
+        "validity": validity,
+        "supporting_corpora": supporting_corpora,
+        "conflicting": conflicting,
+        "evidence": evidence,
+        "corpus_verdicts": corpus_verdicts,
+        "content_terms": units,
+        "supporting_count": len(supporting_corpora),
+        "conflict_count": len(conflicting),
+        "degraded": bool(warnings),
+        "warnings": sorted(set(warnings)),
+        "backends": backends,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Phase 5 — Present
 # ---------------------------------------------------------------------------
 
@@ -850,7 +1062,33 @@ def cmd_query(args: argparse.Namespace) -> int:
     return 3 if warnings else (0 if result["total"] > 0 else 1)
 
 
-def cmd_validate(args: argparse.Namespace) -> int:
+def present_claim_validation(result: dict[str, Any]) -> str:
+    lines = [
+        f"claim: {result['claim']}",
+        f"validity: {result['validity']}%",
+    ]
+    supporting = result["supporting_corpora"]
+    support_label = f"{len(supporting)}"
+    if supporting:
+        support_label += " (" + ", ".join(supporting) + ")"
+    lines.append(f"supporting corpora: {support_label}")
+    lines.append(f"conflicting evidence: {result['conflict_count']}")
+    lines.append("corpus verdicts:")
+    for corpus, verdict in result["corpus_verdicts"].items():
+        lines.append(f"  {corpus}: {verdict}")
+        entries = [e for e in result["evidence"] if e["corpus"] == corpus]
+        if not entries:
+            lines.append("    no qualifying evidence")
+        for entry in entries[:3]:
+            lines.append(
+                f"    {entry['verdict']}: {entry['path']}:{entry['line']} — {entry['snippet']}"
+            )
+        if len(entries) > 3:
+            lines.append(f"    … {len(entries) - 3} more evidence file(s)")
+    return "\n".join(lines)
+
+
+def _cmd_validate_legacy(args: argparse.Namespace) -> int:
     """Read a local file and check whether it contains the claimed term."""
     p = pathlib.Path(args.path)
     if not p.exists():
@@ -864,6 +1102,26 @@ def cmd_validate(args: argparse.Namespace) -> int:
     found = bool(re.search(re.escape(args.term), text, re.IGNORECASE))
     print(json.dumps({"path": str(p), "term": args.term, "found": found}))
     return 0 if found else 1
+
+
+def cmd_validate(args: argparse.Namespace) -> int:
+    """Legacy single-file check, or cross-corpus validation without --path."""
+    if args.path:
+        return _cmd_validate_legacy(args)
+    try:
+        result = validate_claim(args.term, timeout=args.timeout)
+    except ValueError as exc:
+        print(f"iro: error: {exc}", file=sys.stderr)
+        return 2
+    for warn in result["warnings"]:
+        print(f"iro: warning: {warn}", file=sys.stderr)
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(present_claim_validation(result))
+    if result["degraded"]:
+        return 3
+    return 0 if result["validity"] >= 50 and result["supporting_corpora"] else 1
 
 
 # ---------------------------------------------------------------------------
@@ -886,9 +1144,17 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Include per-hit score and evidence features in the output")
     q.set_defaults(func=cmd_query)
 
-    v = sub.add_parser("validate", help="Verify a term against a local file")
-    v.add_argument("term")
-    v.add_argument("--path", required=True)
+    v = sub.add_parser(
+        "validate",
+        help="Check a claim across corpora, or a term in one file with --path",
+        epilog=exits)
+    v.add_argument("term", help="Claim to validate, or term for legacy --path mode")
+    v.add_argument("--path",
+                   help="Legacy mode: verify the term literally occurs in this file")
+    v.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT,
+                   help="Retrieval budget for cross-corpus validation")
+    v.add_argument("--json", action="store_true",
+                   help="Emit cross-corpus validation as JSON")
     v.set_defaults(func=cmd_validate)
 
     return p
@@ -903,6 +1169,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "query":
         if not args.term.strip() or len(args.term) > 4096:
             parser.error("query must contain 1–4096 non-whitespace characters")
+        if args.timeout <= 0:
+            parser.error("timeout must be positive")
+    if args.cmd == "validate" and not args.path:
+        if not args.term.strip() or len(args.term) > 4096:
+            parser.error("claim must contain 1–4096 non-whitespace characters")
         if args.timeout <= 0:
             parser.error("timeout must be positive")
     return args.func(args)
