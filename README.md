@@ -2,6 +2,8 @@
 
 Local search over your files combining exact text (ripgrep) and meaning (ck), returning file:line references and cross-corpus claim checks. Zero Python dependencies beyond the standard library. Missing or broken backends fail loud: warnings go to stderr and irowitness exits with code 3.
 
+[한국어](README.ko.md) · Korean quickstart: 파일을 정확한 단어와 의미로 동시에 검색하고 결과를 `파일:줄번호`로 돌려주는 도구다. `install -m 755 irowitness ~/.local/bin/irowitness` 후 `irowitness query "검색어"`로 바로 쓸 수 있다.
+
 ## Install
 
 Requires python3 (3.11+), ripgrep, and optionally ck for meaning-based search.
