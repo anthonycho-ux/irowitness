@@ -1,3 +1,6 @@
 __pycache__/
 *.pyc
 /tests/fixtures/
+
+BRIEF.md
+REPORT.md
