@@ -37,18 +37,37 @@ from typing import Any
 #   rg_pattern  regex on file names searched by rg; "true" = every file
 # Cross-source validation needs at least two corpora that hold overlapping facts.
 # ---------------------------------------------------------------------------
+def _parse_corpora_file(p: pathlib.Path) -> dict[str, dict[str, Any]]:
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        print(f"iro: error: failed to load config {p}: {exc}", file=sys.stderr)
+        sys.exit(2)
+    if not isinstance(raw, dict):
+        print(f"iro: error: config must be a JSON object: {p}", file=sys.stderr)
+        sys.exit(2)
+    out = {}
+    for name, c in raw.items():
+        if not isinstance(c, dict) or "path" not in c:
+            print(f"iro: error: invalid corpus entry {name!r} in {p}", file=sys.stderr)
+            sys.exit(2)
+        out[name] = {"path": pathlib.Path(os.path.expandvars(str(c["path"]))).expanduser(),
+                     "ck_indexed": bool(c.get("ck_indexed", False)),
+                     "rg_pattern": c.get("rg_pattern", "true")}
+    return out
+
+
 def _load_corpora() -> dict[str, dict[str, Any]]:
-    cfg = os.environ.get("IROWITNESS_CONFIG") or str(
-        pathlib.Path.home() / ".config" / "irowitness" / "corpora.json")
-    p = pathlib.Path(cfg).expanduser()
+    env_cfg = os.environ.get("IROWITNESS_CONFIG", "").strip()
+    if env_cfg:
+        p = pathlib.Path(env_cfg).expanduser()
+        if not p.is_file():
+            print(f"iro: error: IROWITNESS_CONFIG not found: {p}", file=sys.stderr)
+            sys.exit(2)
+        return _parse_corpora_file(p)
+    p = pathlib.Path.home() / ".config" / "irowitness" / "corpora.json"
     if p.is_file():
-        raw = json.loads(p.read_text())
-        out = {}
-        for name, c in raw.items():
-            out[name] = {"path": pathlib.Path(os.path.expandvars(str(c["path"]))).expanduser(),
-                         "ck_indexed": bool(c.get("ck_indexed", False)),
-                         "rg_pattern": c.get("rg_pattern", "true")}
-        return out
+        return _parse_corpora_file(p)
     return {"here": {"path": pathlib.Path.cwd(), "ck_indexed": False, "rg_pattern": "true"}}
 
 
@@ -106,9 +125,12 @@ CLAIM_WINDOW_STEP = 4
 CLAIM_MAX_CANDIDATES_PER_CORPUS = 25
 NEGATION_CUE_PATTERNS = tuple(
     re.compile(pattern, re.IGNORECASE) for pattern in (
-        r"\bnot\b", r"\bnever\b", r"\bno\s+longer\b", r"\breplaced\b",
-        r"\bretired\b", r"\bdeprecated\b", r"\bsuperseded\b",
-        r"\boutdated\b", r"\bwas\b", r"\bformerly\b",
+        r"\bnot\b", r"\bno\b(?!\.)", r"\bnever\b",
+        r"\bcannot\b", r"n't\b", r"\bno\s+longer\b",
+        r"\bwas\s+(?:deprecated|replaced|removed|retired|superseded|disabled)\b",
+        r"\breplaced\b", r"\bretired\b", r"\bdeprecated\b",
+        r"\bsuperseded\b", r"\boutdated\b", r"\bformerly\b",
+        r"안\s*함", r"폐기", r"사용하지\s*않", r"더\s*이상",
     )
 )
 
@@ -259,6 +281,16 @@ def _ck_index_state(cfg: dict[str, Any], timeout: float = 10) -> dict[str, Any]:
 
 def _ck_run(root, term: str, mode: str, timeout: float,
             deadline: float | None = None):
+    rg_pattern = cfg.get("rg_pattern", "true")
+    rg_re: re.Pattern[str] | None = None
+    if rg_pattern and str(rg_pattern).strip().lower() != "true":
+        try:
+            rg_re = re.compile(str(rg_pattern))
+        except re.error as exc:
+            if warnings is not None:
+                warnings.append(f"{corpus}: invalid rg_pattern {rg_pattern!r}: {exc}")
+            return []
+
     budget = _remaining(deadline, timeout)
     if budget <= 0:
         return None, "ck query skipped: budget exhausted"
@@ -442,6 +474,16 @@ def _rg_query(corpus: str, cfg: dict, term: str, timeout: float = PER_SOURCE_TIM
     pat_terms = [_norm(t) for t in tokens if _norm(t)]
     phrase_re = re.compile(re.escape(term), re.IGNORECASE) if term.strip() else None
     pat_args = [a for p in patterns for a in ("-e", p)]
+    rg_pattern = cfg.get("rg_pattern", "true")
+    rg_re: re.Pattern[str] | None = None
+    if rg_pattern and str(rg_pattern).strip().lower() != "true":
+        try:
+            rg_re = re.compile(str(rg_pattern))
+        except re.error as exc:
+            if warnings is not None:
+                warnings.append(f"{corpus}: invalid rg_pattern {rg_pattern!r}: {exc}")
+            return []
+
     budget = _remaining(deadline, timeout)
     if budget <= 0:
         if warnings is not None:
@@ -480,6 +522,13 @@ def _rg_query(corpus: str, cfg: dict, term: str, timeout: float = PER_SOURCE_TIM
             lineno = int(m.group(2))
             snippet = m.group(3).strip()[:200]
             if path and not _noise_path(path):
+                if rg_re is not None:
+                    try:
+                        rel = os.path.relpath(path, str(cfg["path"]))
+                    except ValueError:
+                        rel = path
+                    if not (rg_re.search(rel) or rg_re.search(path)):
+                        continue
                 if path not in hits_by_path:
                     hits_by_path[path] = {
                         "backend": "rg", "corpus": corpus, "path": path,
@@ -726,23 +775,40 @@ def validate(hits: dict[str, list[dict]], term: str = "",
     # validate bottleneck on the full index (exact queries touched ~400 files
     # per corpus). I/O-bound; scoring itself stays single-threaded below so
     # the feature values are identical to the serial version.
-    def _read(path: str) -> tuple[str, int]:
+    def _read(item: tuple[str, list[int]]) -> tuple[str, int]:
+        path, target_lines = item
         p = pathlib.Path(path)
         try:
-            # Cap the text scored at READ_CAP bytes: multi-MB session dumps
-            # made the \W+ flatten below cost ~3 s per query. The real size
-            # still feeds the big-file penalty; rg/ck already located any
-            # deep match, so scoring only needs the head of the file.
             size = p.stat().st_size
+            if size <= READ_CAP or not target_lines:
+                with open(p, "rb") as fh:
+                    raw = fh.read(READ_CAP)
+                return raw.decode("utf-8", errors="ignore"), size
+            # File exceeds READ_CAP: read the head for head_* features and
+            # stream around matched line numbers so deep matches keep coverage.
+            head_cap = READ_CAP // 2
             with open(p, "rb") as fh:
-                raw = fh.read(READ_CAP)
-            return raw.decode("utf-8", errors="ignore"), size
+                head_text = fh.read(head_cap).decode("utf-8", errors="ignore")
+            max_line = max(target_lines) + 20
+            ranges = [(max(1, ln - 20), ln + 20) for ln in target_lines]
+            kept: list[str] = []
+            kept_bytes = 0
+            tail_cap = READ_CAP - head_cap
+            with open(p, "r", encoding="utf-8", errors="ignore") as fh:
+                for lineno, line in enumerate(fh, 1):
+                    if lineno > max_line or kept_bytes >= tail_cap:
+                        break
+                    if any(lo <= lineno <= hi for lo, hi in ranges):
+                        kept.append(line)
+                        kept_bytes += len(line.encode("utf-8", errors="ignore"))
+            return head_text + "\n" + "".join(kept), size
         except (OSError, ValueError):
             return "", 0
 
     texts: dict[str, tuple[str, int]] = {}
+    read_items = [(key, by_key[key].get("lines", [])) for key in pending]
     with ThreadPoolExecutor(max_workers=16) as ex:
-        for key, tup in zip(pending, ex.map(_read, pending)):
+        for key, tup in zip(pending, ex.map(_read, read_items)):
             texts[key] = tup
 
     # Evidence pass: compute coverage + ranking features per unique file.
@@ -847,15 +913,18 @@ def _claim_units(claim: str) -> list[str]:
     return [t for t in unique if t not in GENERIC and t not in CLAIM_STOPWORDS]
 
 
-def _claim_windows(text: str) -> list[list[tuple[int, str]]]:
-    """Return overlapping paragraph-sized windows as (line number, line) rows.
+def _has_negation_cue(text: str) -> bool:
+    return any(cue.search(text) for cue in NEGATION_CUE_PATTERNS)
 
-    Blank lines are omitted. Windows contain at most CLAIM_WINDOW_LINES
-    non-blank lines and overlap by half a window, so a statement split near a
-    chunk boundary still has a chance to be evaluated as one unit.
-    """
-    rows = [(n, line) for n, line in enumerate(text.splitlines(), 1)
-            if line.strip()]
+
+def _unit_in_text(norm: str, flat: str, padded: str) -> bool:
+    if not norm:
+        return False
+    return (f" {norm} " in padded) if norm.isascii() else (norm in flat)
+
+
+def _paragraph_windows(rows: list[tuple[int, str]]) -> list[list[tuple[int, str]]]:
+    """Slice one non-blank paragraph into overlapping windows."""
     if not rows:
         return []
     width = CLAIM_WINDOW_LINES
@@ -868,51 +937,114 @@ def _claim_windows(text: str) -> list[list[tuple[int, str]]]:
     return [rows[start:start + width] for start in starts]
 
 
-def _scan_claim_file(path: str, units: list[str]) -> dict[str, Any] | None:
-    """Find the strongest qualifying support/conflict window in one file."""
-    try:
-        p = pathlib.Path(path)
-        with open(p, "rb") as fh:
-            raw = fh.read(READ_CAP)
-        text = raw.decode("utf-8", errors="ignore")
-    except (OSError, ValueError):
-        return None
+def _claim_windows(text: str) -> list[list[tuple[int, str]]]:
+    """Return overlapping paragraph-sized windows without crossing blank lines."""
+    windows: list[list[tuple[int, str]]] = []
+    para: list[tuple[int, str]] = []
+    for n, line in enumerate(text.splitlines(), 1):
+        if line.strip():
+            para.append((n, line))
+        elif para:
+            windows.extend(_paragraph_windows(para))
+            para = []
+    if para:
+        windows.extend(_paragraph_windows(para))
+    return windows
 
+
+def _iter_claim_windows(lines) -> Any:
+    """Stream overlapping paragraph-sized windows from a line iterator."""
+    para: list[tuple[int, str]] = []
+    for n, line in enumerate(lines, 1):
+        stripped = line.rstrip("\r\n")
+        if stripped.strip():
+            para.append((n, stripped))
+        elif para:
+            yield from _paragraph_windows(para)
+            para = []
+    if para:
+        yield from _paragraph_windows(para)
+
+
+def _matched_slice_text(
+    rows: list[tuple[int, str]],
+    norm_units: list[tuple[str, str]],
+    threshold: float,
+) -> str:
+    """Return the shortest contiguous line span in `rows` that meets `threshold`."""
+    n = len(rows)
+    if n <= 1:
+        return "\n".join(line for _, line in rows)
+    row_hits: list[set[str]] = []
+    for _, line in rows:
+        flat = _norm(line)
+        padded = f" {flat} "
+        row_hits.append({
+            unit for unit, norm in norm_units
+            if _unit_in_text(norm, flat, padded)
+        })
+    best_span: tuple[int, int] | None = None
+    total = len(norm_units)
+    for start in range(n):
+        seen: set[str] = set()
+        for end in range(start, n):
+            seen |= row_hits[end]
+            if len(seen) / total >= threshold:
+                if best_span is None or (end - start) < (best_span[1] - best_span[0]):
+                    best_span = (start, end)
+                break
+    if best_span is None:
+        return "\n".join(line for _, line in rows)
+    s, e = best_span
+    return "\n".join(line for _, line in rows[s:e + 1])
+
+
+def _scan_claim_file(path: str, units: list[str],
+                     claim_negated: bool = False) -> dict[str, Any] | None:
+    """Find the strongest qualifying support/conflict window in one file."""
+    p = pathlib.Path(path)
     norm_units = [(unit, _norm(unit)) for unit in units]
     best_support: dict[str, Any] | None = None
     best_conflict: dict[str, Any] | None = None
-    for rows in _claim_windows(text):
-        window_text = "\n".join(line for _, line in rows)
-        flat = _norm(window_text)
-        padded = f" {flat} "
-        matched = [unit for unit, norm in norm_units
-                   if norm and f" {norm} " in padded]
-        ratio = len(matched) / len(units)
-        if ratio < CLAIM_SUPPORT_THRESHOLD:
-            continue
+    try:
+        with open(p, "r", encoding="utf-8", errors="ignore") as fh:
+            for rows in _iter_claim_windows(fh):
+                window_text = "\n".join(line for _, line in rows)
+                flat = _norm(window_text)
+                padded = f" {flat} "
+                matched = [unit for unit, norm in norm_units
+                           if _unit_in_text(norm, flat, padded)]
+                ratio = len(matched) / len(units)
+                if ratio < CLAIM_SUPPORT_THRESHOLD:
+                    continue
 
-        line_no = rows[0][0]
-        for candidate_line, original in rows:
-            candidate_flat = f" {_norm(original)} "
-            has_unit = any(norm and f" {norm} " in candidate_flat
-                           for _, norm in norm_units)
-            if has_unit:
-                line_no = candidate_line
-                break
-        snippet = re.sub(r"\s+", " ", window_text).strip()[:220]
-        is_conflict = any(cue.search(window_text) for cue in NEGATION_CUE_PATTERNS)
-        entry: dict[str, Any] = {
-            "path": str(p),
-            "line": line_no,
-            "verdict": "conflict" if is_conflict else "support",
-            "snippet": snippet,
-            "_ratio": ratio,
-        }
-        if entry["verdict"] == "conflict":
-            if best_conflict is None or ratio > best_conflict["_ratio"]:
-                best_conflict = entry
-        elif best_support is None or ratio > best_support["_ratio"]:
-            best_support = entry
+                line_no = rows[0][0]
+                for candidate_line, original in rows:
+                    candidate_flat = _norm(original)
+                    candidate_padded = f" {candidate_flat} "
+                    has_unit = any(_unit_in_text(norm, candidate_flat, candidate_padded)
+                                   for _, norm in norm_units)
+                    if has_unit:
+                        line_no = candidate_line
+                        break
+                snippet = re.sub(r"\s+", " ", window_text).strip()[:220]
+                scope_text = _matched_slice_text(rows, norm_units, CLAIM_SUPPORT_THRESHOLD)
+                window_negated = _has_negation_cue(scope_text)
+                is_conflict = (window_negated != claim_negated)
+                entry: dict[str, Any] = {
+                    "path": str(p),
+                    "line": line_no,
+                    "verdict": "conflict" if is_conflict else "support",
+                    "snippet": snippet,
+                    "_ratio": ratio,
+                }
+                if entry["verdict"] == "conflict":
+                    if best_conflict is None or ratio > best_conflict["_ratio"]:
+                        best_conflict = entry
+                elif best_support is None or ratio > best_support["_ratio"]:
+                    best_support = entry
+    except (OSError, ValueError):
+        return None
 
     # A contradiction is more decision-relevant than a same-file positive
     # mention, so it wins when both kinds of qualifying windows exist.
@@ -950,6 +1082,7 @@ def validate_claim(claim: str, timeout: float = DEFAULT_TIMEOUT) -> dict[str, An
     units = _claim_units(claim)
     if not units:
         raise ValueError("claim has no searchable content words")
+    claim_negated = _has_negation_cue(claim)
 
     retrieval_term = " ".join(units)
     warnings: list[str] = []
@@ -963,7 +1096,7 @@ def validate_claim(claim: str, timeout: float = DEFAULT_TIMEOUT) -> dict[str, An
     for corpus in CORPORA:
         corpus_evidence: list[tuple[float, dict[str, Any]]] = []
         for path in candidates.get(corpus, []):
-            found = _scan_claim_file(path, units)
+            found = _scan_claim_file(path, units, claim_negated=claim_negated)
             if found is None:
                 continue
             ratio = found.pop("_ratio")
@@ -1018,7 +1151,7 @@ def validate_claim(claim: str, timeout: float = DEFAULT_TIMEOUT) -> dict[str, An
 
 def present(result: dict[str, Any], as_json: bool = False) -> str:
     if as_json:
-        return json.dumps(result, indent=2)
+        return json.dumps(result, indent=2, ensure_ascii=False)
     lines = [f"iro results — {result['total']} concordant hits"]
     for h in result["hits"][:10]:
         conf_icon = {"high": "●", "medium": "◐", "low": "○"}[h["confidence"]]
@@ -1090,17 +1223,23 @@ def present_claim_validation(result: dict[str, Any]) -> str:
 
 def _cmd_validate_legacy(args: argparse.Namespace) -> int:
     """Read a local file and check whether it contains the claimed term."""
+    if not args.term.strip():
+        print("✗ term must not be empty", file=sys.stderr)
+        return 2
     p = pathlib.Path(args.path)
     if not p.exists():
         print(f"✗ path does not exist: {p}", file=sys.stderr)
         return 2
+    if not p.is_file():
+        print(f"✗ path is not a file: {p}", file=sys.stderr)
+        return 2
     try:
         text = p.read_text(errors="replace")
-    except PermissionError:
-        print(f"✗ not readable: {p}", file=sys.stderr)
+    except OSError as exc:
+        print(f"✗ not readable: {p} ({exc})", file=sys.stderr)
         return 2
     found = bool(re.search(re.escape(args.term), text, re.IGNORECASE))
-    print(json.dumps({"path": str(p), "term": args.term, "found": found}))
+    print(json.dumps({"path": str(p), "term": args.term, "found": found}, ensure_ascii=False))
     return 0 if found else 1
 
 
@@ -1116,7 +1255,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
     for warn in result["warnings"]:
         print(f"iro: warning: {warn}", file=sys.stderr)
     if args.json:
-        print(json.dumps(result, indent=2))
+        print(json.dumps(result, indent=2, ensure_ascii=False))
     else:
         print(present_claim_validation(result))
     if result["degraded"]:
